@@ -6,7 +6,7 @@ use common::iterator_ext::{FallibleIteratorExt, IteratorExt};
 use common::types::{DeferredBehavior, PointOffsetType};
 use itertools::{Either, Itertools};
 
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::order_by::{Direction, OrderBy, OrderValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -43,61 +43,61 @@ where
 
         let start_from = order_by.start_from();
 
-        let points_values = self
-            .payload_index
-            .iter_filtered_points(
-                condition,
-                cardinality_estimation,
-                is_stopped,
-                deferred_behavior,
-            )?
-            .filter_map(|internal_id| {
-                let external_id = self.id_tracker.external_id(internal_id)?;
-                let values = numeric_index.get_ordering_values(internal_id);
-                Some(values.map(|values| (external_id, values)))
-            });
+        let internal_ids = self.payload_index.iter_filtered_points(
+            condition,
+            cardinality_estimation,
+            is_stopped,
+            deferred_behavior,
+        )?;
 
-        points_values.process_results(|mut points_values| {
-            // The pairs of the current point with distinct values, not listed yet
-            let mut point_pairs = Vec::new();
-            let values_ids_iterator = std::iter::from_fn(|| {
-                loop {
-                    if let Some(pair) = point_pairs.pop() {
-                        return Some(pair);
-                    }
-                    let (external_id, values) = points_values.next()?;
-                    // Repeat a point for as many distinct values as it has.
-                    point_pairs.extend(
-                        values
-                            // But only those which start from `start_from`.
-                            .filter(|value| match order_by.direction() {
-                                Direction::Asc => value >= &start_from,
-                                Direction::Desc => value <= &start_from,
-                            })
-                            .map(|value| (value, external_id)),
-                    );
-                    point_pairs.sort_unstable_by_key(|(value, _)| *value);
-                    point_pairs.dedup_by_key(|(value, _)| *value);
-                }
-            });
+        let mut points = Vec::new();
+        self.id_tracker
+            .external_ids_batch(internal_ids, |internal_id, external_id| {
+                points.push((external_id, internal_id));
+            })?;
+        check_process_stopped(is_stopped)?;
 
-            match order_by.direction() {
-                Direction::Asc => {
-                    let mut page = match limit {
-                        Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                        None => values_ids_iterator.collect(),
-                    };
-                    page.sort_unstable_by_key(|(value, _)| *value);
-                    page
-                }
-                Direction::Desc => {
-                    let mut page = match limit {
-                        Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                        None => values_ids_iterator.collect(),
-                    };
-                    page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                    page
-                }
+        let mut values_ids = Vec::new();
+        // The pairs of the current point, not listed yet
+        let mut point_pairs: Vec<(OrderValue, PointIdType)> = Vec::new();
+        let mut list_point_pairs = |point_pairs: &mut Vec<_>| {
+            // Repeat a point for as many distinct values as it has.
+            point_pairs.sort_unstable_by_key(|(value, _)| *value);
+            point_pairs.dedup_by_key(|(value, _)| *value);
+            values_ids.append(point_pairs);
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
+            // The values of a point come one after another.
+            if point_pairs.last().is_some_and(|&(_, id)| id != external_id) {
+                list_point_pairs(&mut point_pairs);
+            }
+            // But only those which start from `start_from`.
+            let starts_from = match order_by.direction() {
+                Direction::Asc => value >= start_from,
+                Direction::Desc => value <= start_from,
+            };
+            if starts_from {
+                point_pairs.push((value, external_id));
+            }
+        })?;
+        list_point_pairs(&mut point_pairs);
+
+        Ok(match order_by.direction() {
+            Direction::Asc => {
+                let mut page = match limit {
+                    Some(limit) => peek_top_smallest_iterable(values_ids, limit),
+                    None => values_ids,
+                };
+                page.sort_unstable_by_key(|(value, _)| *value);
+                page
+            }
+            Direction::Desc => {
+                let mut page = match limit {
+                    Some(limit) => peek_top_largest_iterable(values_ids, limit),
+                    None => values_ids,
+                };
+                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
+                page
             }
         })
     }
