@@ -57,6 +57,10 @@ where
             })?;
         check_process_stopped(is_stopped)?;
 
+        let page_order = |a: &(OrderValue, PointIdType), b: &_| match order_by.direction() {
+            Direction::Asc => a.cmp(b),
+            Direction::Desc => b.cmp(a),
+        };
         let mut values_ids = Vec::new();
         // The pairs of the current point, not listed yet
         let mut point_pairs: Vec<(OrderValue, PointIdType)> = Vec::new();
@@ -65,6 +69,13 @@ where
             point_pairs.sort_unstable_by_key(|(value, _)| *value);
             point_pairs.dedup_by_key(|(value, _)| *value);
             values_ids.append(point_pairs);
+            // A point can have any number of values: keep the page candidates only.
+            if let Some(limit) = limit
+                && values_ids.len() >= limit.max(1).saturating_mul(2)
+            {
+                values_ids.select_nth_unstable_by(limit, page_order);
+                values_ids.truncate(limit);
+            }
         };
         numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
             // The values of a point come one after another.
