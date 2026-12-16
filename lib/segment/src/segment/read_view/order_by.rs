@@ -77,7 +77,7 @@ where
                 values_ids.truncate(limit);
             }
         };
-        numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
+        let on_value = |external_id, value| {
             // The values of a point come one after another.
             if point_pairs.last().is_some_and(|&(_, id)| id != external_id) {
                 list_point_pairs(&mut point_pairs);
@@ -90,7 +90,8 @@ where
             if starts_from {
                 point_pairs.push((value, external_id));
             }
-        })?;
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), is_stopped, on_value)?;
         list_point_pairs(&mut point_pairs);
 
         Ok(match order_by.direction() {
