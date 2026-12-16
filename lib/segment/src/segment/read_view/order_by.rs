@@ -6,7 +6,7 @@ use common::iterator_ext::{FallibleIteratorExt, IteratorExt};
 use common::types::{DeferredBehavior, PointOffsetType};
 use itertools::{Either, Itertools};
 
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::order_by::{Direction, OrderBy, OrderValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -43,54 +43,61 @@ where
 
         let start_from = order_by.start_from();
 
-        let points_values = self
-            .payload_index
-            .iter_filtered_points(
-                condition,
-                cardinality_estimation,
-                is_stopped,
-                deferred_behavior,
-            )?
-            .map(|internal_id| {
-                let values = numeric_index.get_ordering_values(internal_id)?;
-                Ok((internal_id, values))
-            });
+        let internal_ids = self.payload_index.iter_filtered_points(
+            condition,
+            cardinality_estimation,
+            is_stopped,
+            deferred_behavior,
+        )?;
 
-        points_values.process_results(|points_values| {
-            let values_ids_iterator = points_values
-                .flat_map(|(internal_id, values)| {
-                    // Repeat a point for as many values as it has.
-                    values
-                        // But only those which start from `start_from`.
-                        .filter(|value| match order_by.direction() {
-                            Direction::Asc => value >= &start_from,
-                            Direction::Desc => value <= &start_from,
-                        })
-                        .map(move |ordering_value| (ordering_value, internal_id))
-                })
-                .filter_map(|(value, internal_id)| {
-                    self.id_tracker
-                        .external_id(internal_id)
-                        .map(|external_id| (value, external_id))
-                });
+        let mut points = Vec::new();
+        self.id_tracker
+            .external_ids_batch(internal_ids, |internal_id, external_id| {
+                points.push((external_id, internal_id));
+            })?;
+        check_process_stopped(is_stopped)?;
 
-            match order_by.direction() {
-                Direction::Asc => {
-                    let mut page = match limit {
-                        Some(limit) => peek_top_smallest_iterable(values_ids_iterator, limit),
-                        None => values_ids_iterator.collect(),
-                    };
-                    page.sort_unstable_by_key(|(value, _)| *value);
-                    page
+        let page_order = |a: &(OrderValue, PointIdType), b: &_| match order_by.direction() {
+            Direction::Asc => a.cmp(b),
+            Direction::Desc => b.cmp(a),
+        };
+        let mut values_ids = Vec::new();
+        let on_value = |external_id, value| {
+            // Repeat a point for as many values as it has.
+            // But only those which start from `start_from`.
+            let starts_from = match order_by.direction() {
+                Direction::Asc => value >= start_from,
+                Direction::Desc => value <= start_from,
+            };
+            if starts_from {
+                values_ids.push((value, external_id));
+                // A point can have any number of values: keep the page candidates only.
+                if let Some(limit) = limit
+                    && values_ids.len() >= limit.max(1).saturating_mul(2)
+                {
+                    values_ids.select_nth_unstable_by(limit, page_order);
+                    values_ids.truncate(limit);
                 }
-                Direction::Desc => {
-                    let mut page = match limit {
-                        Some(limit) => peek_top_largest_iterable(values_ids_iterator, limit),
-                        None => values_ids_iterator.collect(),
-                    };
-                    page.sort_unstable_by_key(|(value, _)| Reverse(*value));
-                    page
-                }
+            }
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), is_stopped, on_value)?;
+
+        Ok(match order_by.direction() {
+            Direction::Asc => {
+                let mut page = match limit {
+                    Some(limit) => peek_top_smallest_iterable(values_ids, limit),
+                    None => values_ids,
+                };
+                page.sort_unstable_by_key(|(value, _)| *value);
+                page
+            }
+            Direction::Desc => {
+                let mut page = match limit {
+                    Some(limit) => peek_top_largest_iterable(values_ids, limit),
+                    None => values_ids,
+                };
+                page.sort_unstable_by_key(|(value, _)| Reverse(*value));
+                page
             }
         })
     }

@@ -1,14 +1,19 @@
 use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
 
+use ahash::{AHashMap, AHashSet};
 use common::types::PointOffsetType;
 use serde_json::{Number, Value};
 use uuid::Uuid;
 
+use super::numeric_index_read::NumericIndexRead;
 use super::storage::NumericIndexInner;
-use super::{NumericIndex, NumericIndexIntoInnerValue};
+use super::{Encodable, NumericIndex, NumericIndexIntoInnerValue};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
 use crate::index::field_index::ValueIndexer;
+use crate::index::field_index::numeric_point::Numericable;
+use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::utils::value_to_integer;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::types::{
@@ -170,63 +175,81 @@ impl NumericIndexIntoInnerValue<UuidIntType, UuidPayloadType>
 // impl. `FieldIndex::value_retriever` dispatches here per variant.
 
 impl NumericIndex<IntPayloadType, IntPayloadType> {
-    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(
-            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
-                Ok(self
-                    .get_values(point_id)?
-                    .into_iter()
-                    .flatten()
-                    .map(|v| Value::Number(Number::from(v)))
-                    .collect())
-            },
-        )
+    pub fn value_retriever<'a>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<VariableRetrieverFn<'a>> {
+        value_retriever(&self.inner, self.is_cold(), points, |v| {
+            Some(Value::Number(Number::from(v)))
+        })
     }
 }
 
 impl NumericIndex<IntPayloadType, DateTimePayloadType> {
-    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(
-            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
-                Ok(self
-                    .get_values(point_id)?
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| {
-                        serde_json::to_value(DateTimePayloadType::from_timestamp(v)?).ok()
-                    })
-                    .collect())
-            },
-        )
+    pub fn value_retriever<'a>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<VariableRetrieverFn<'a>> {
+        value_retriever(&self.inner, self.is_cold(), points, |v| {
+            serde_json::to_value(DateTimePayloadType::from_timestamp(v)?).ok()
+        })
     }
 }
 
 impl NumericIndex<FloatPayloadType, FloatPayloadType> {
-    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(
-            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
-                Ok(self
-                    .get_values(point_id)?
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| Some(Value::Number(Number::from_f64(v)?)))
-                    .collect())
-            },
-        )
+    pub fn value_retriever<'a>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<VariableRetrieverFn<'a>> {
+        value_retriever(&self.inner, self.is_cold(), points, |v| {
+            Some(Value::Number(Number::from_f64(v)?))
+        })
     }
 }
 
 impl NumericIndex<UuidIntType, UuidPayloadType> {
-    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(
-            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
-                Ok(self
-                    .get_values(point_id)?
-                    .into_iter()
-                    .flatten()
-                    .map(|value| Value::String(UuidPayloadType::from_u128(value).to_string()))
-                    .collect())
-            },
-        )
+    pub fn value_retriever<'a>(
+        &'a self,
+        points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<VariableRetrieverFn<'a>> {
+        value_retriever(&self.inner, self.is_cold(), points, |value| {
+            Some(Value::String(UuidPayloadType::from_u128(value).to_string()))
+        })
     }
+}
+
+pub(super) fn value_retriever<'a, T, I>(
+    index: &'a I,
+    cold: bool,
+    points: &AHashSet<PointOffsetType>,
+    to_json: impl Fn(T) -> Option<Value> + 'a,
+) -> OperationResult<VariableRetrieverFn<'a>>
+where
+    T: Encodable + Numericable + Default + StoredValue,
+    I: NumericIndexRead<T>,
+{
+    if !cold {
+        return Ok(Box::new(move |point_id| {
+            Ok(index
+                .get_values(point_id)?
+                .into_iter()
+                .flatten()
+                .filter_map(&to_json)
+                .collect())
+        }));
+    }
+    let mut values: AHashMap<_, MultiValue<T>> = (points.iter())
+        .map(|&point_id| (point_id, MultiValue::new()))
+        .collect();
+    let items = points.iter().map(|&point_id| (point_id, point_id));
+    index.for_each_value(items, &AtomicBool::new(false), |point_id, value| {
+        values.entry(point_id).or_default().push(value);
+    })?;
+    Ok(Box::new(move |point_id| {
+        Ok(values[&point_id]
+            .iter()
+            .copied()
+            .filter_map(&to_json)
+            .collect())
+    }))
 }

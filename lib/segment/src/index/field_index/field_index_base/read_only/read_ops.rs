@@ -302,14 +302,14 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         // The numeric, map, bool and geo variants build their per-variant
         // closure via an inherent `value_retriever` method.
         Ok(match self {
-            ReadOnlyFieldIndex::IntIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::DatetimeIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::IntIndex(idx) => Some(idx.value_retriever(points)?),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::IntMapIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::KeywordIndex(idx) => Some(idx.value_retriever(points)?),
-            ReadOnlyFieldIndex::FloatIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::FloatIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::BoolIndex(idx) => Some(idx.value_retriever()?),
             ReadOnlyFieldIndex::GeoIndex(idx) => Some(idx.value_retriever()),
-            ReadOnlyFieldIndex::UuidIndex(idx) => Some(idx.value_retriever()),
+            ReadOnlyFieldIndex::UuidIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::UuidMapIndex(idx) => Some(idx.value_retriever(points)?),
             ReadOnlyFieldIndex::FullTextIndex(_) | ReadOnlyFieldIndex::NullIndex(_) => None,
             ReadOnlyFieldIndex::Nested(idx) => idx.value_retriever(points)?,

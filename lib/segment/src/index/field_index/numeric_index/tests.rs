@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ahash::AHashSet;
 use blobstore::Blob;
 use common::ambient;
 use common::bitvec::{BitSlice, BitVec};
@@ -17,7 +18,7 @@ use serde_json::Value;
 use tempfile::{Builder, TempDir};
 
 use super::*;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
@@ -215,6 +216,27 @@ fn test_cardinality_exp(#[case] index_type: IndexType) {
     cardinality_request(&index, Range::from_bounds(10.0..));
 
     cardinality_request(&index, Range::from_bounds(110.0..));
+}
+
+/// A stop raised while values are read ends the read at the next point, in RAM and on disk.
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_for_each_value_stops(#[case] index_type: IndexType) {
+    let (_temp_dir, index) = random_index(100, 2, index_type);
+    let _scope = ambient::test_guard();
+
+    let is_stopped = AtomicBool::new(false);
+    let mut points = Vec::new();
+    let items = (0..100).map(|idx| (idx, idx));
+    let result = index.inner().for_each_value(items, &is_stopped, |idx, _| {
+        points.push(idx);
+        is_stopped.store(true, Ordering::Relaxed);
+    });
+    assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    points.dedup();
+    assert_eq!(points.len(), 1);
 }
 
 #[rstest]
@@ -469,26 +491,31 @@ fn test_formula_reports_unreadable_numeric_values(#[case] default: Option<f64>) 
     .unwrap();
 
     let path = JsonPath::new("value");
-    let defaults = default
+    let defaults: HashMap<_, _> = default
         .map(|default| (VariableId::Payload(path.clone()), Value::from(default)))
         .into_iter()
         .collect();
-    let scorer = FormulaScorer::new(
-        ParsedExpression::new_payload_id(path.clone()),
-        &[],
-        HashMap::from([(path, index.value_retriever())]),
-        Vec::new(),
-        defaults,
-    );
+    let points = AHashSet::from([3]);
+    let score = || {
+        let retriever = index.value_retriever(&points)?;
+        FormulaScorer::new(
+            ParsedExpression::new_payload_id(path.clone()),
+            &[],
+            HashMap::from([(path.clone(), retriever)]),
+            Vec::new(),
+            defaults.clone(),
+        )
+        .score(3)
+    };
 
-    assert_eq!(scorer.score(3).unwrap(), 3.0);
+    assert_eq!(score().unwrap(), 3.0);
 
     fail_reads.store(true, Ordering::Relaxed);
-    assert_injected(scorer.score(3), "formula score");
+    assert_injected(score(), "formula score");
 
     // The failure was transient: nothing was cached as "no values".
     fail_reads.store(false, Ordering::Relaxed);
-    assert_eq!(scorer.score(3).unwrap(), 3.0);
+    assert_eq!(score().unwrap(), 3.0);
 }
 
 #[rstest]
