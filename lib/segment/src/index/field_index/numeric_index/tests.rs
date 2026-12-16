@@ -17,7 +17,7 @@ use serde_json::Value;
 use tempfile::{Builder, TempDir};
 
 use super::*;
-use crate::common::operation_error::OperationResult;
+use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
@@ -215,6 +215,27 @@ fn test_cardinality_exp(#[case] index_type: IndexType) {
     cardinality_request(&index, Range::from_bounds(10.0..));
 
     cardinality_request(&index, Range::from_bounds(110.0..));
+}
+
+/// A stop raised while values are read ends the read at the next point, in RAM and on disk.
+#[rstest]
+#[case(IndexType::MutableGridstore)]
+#[case(IndexType::Mmap)]
+#[case(IndexType::RamMmap)]
+fn test_for_each_value_stops(#[case] index_type: IndexType) {
+    let (_temp_dir, index) = random_index(100, 2, index_type);
+    let _scope = ambient::test_guard();
+
+    let is_stopped = AtomicBool::new(false);
+    let mut points = Vec::new();
+    let items = (0..100).map(|idx| (idx, idx));
+    let result = index.inner().for_each_value(items, &is_stopped, |idx, _| {
+        points.push(idx);
+        is_stopped.store(true, Ordering::Relaxed);
+    });
+    assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    points.dedup();
+    assert_eq!(points.len(), 1);
 }
 
 #[rstest]
