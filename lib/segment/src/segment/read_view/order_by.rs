@@ -62,7 +62,7 @@ where
             Direction::Desc => b.cmp(a),
         };
         let mut values_ids = Vec::new();
-        numeric_index.for_each_ordering_value(points.into_iter(), |external_id, value| {
+        let on_value = |external_id, value| {
             // Repeat a point for as many values as it has.
             // But only those which start from `start_from`.
             let starts_from = match order_by.direction() {
@@ -79,7 +79,8 @@ where
                     values_ids.truncate(limit);
                 }
             }
-        })?;
+        };
+        numeric_index.for_each_ordering_value(points.into_iter(), is_stopped, on_value)?;
 
         Ok(match order_by.direction() {
             Direction::Asc => {
